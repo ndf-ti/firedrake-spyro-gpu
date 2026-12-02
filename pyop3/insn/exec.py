@@ -22,6 +22,7 @@ import pyop3.cache
 import pyop3.cc
 import pyop3.collections
 import pyop3.config
+import pyop3.device
 import pyop3.dtypes
 import pyop3.expr
 import pyop3.insn.base
@@ -29,6 +30,16 @@ from pyop3 import utils
 from pyop3.cache import cached_method, memory_cache
 from pyop3.device import Device, get_current_device
 from pyop3.constants import INC, MAX_RW, MAX_WRITE, MIN_RW, MIN_WRITE, READ, RW, WRITE
+
+# The groups of intents that CompiledCodeExecutor._buffer_exchanges_by_type
+# tests on every kernel call.
+_INTENTS_NEEDING_VALID_DATA = frozenset({READ, RW, MAX_RW, MIN_RW})
+_REDUCTION_INTENTS = frozenset({INC, MAX_RW, MAX_WRITE, MIN_RW, MIN_WRITE})
+_RW_REDUCTION_INTENTS = frozenset({MAX_RW, MIN_RW})
+
+# The value that CompiledCodeExecutor._buffer_exchanges returns for a buffer
+# that needs no exchange.
+_NO_EXCHANGES = ((), (), (), ())
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -160,12 +171,18 @@ class InstructionExecutionContext:
 
         # unpack instruction arguments into buffers, as these are what are
         # actually passed to the compiled code
+        # Each access of a singledispatchmethod builds a new function, so it is
+        # bound once.
+        extract_buffers = self._extract_buffers
         new_buffers = {}
         for arg_name, new_arg in kwargs.items():
             orig_arg_buffers = self._argument_name_to_buffer_map[arg_name]
-            new_arg_buffers = self._extract_buffers(new_arg)
+            new_arg_buffers = extract_buffers(new_arg)
             for orig_buffer, new_buffer in zip(orig_arg_buffers, new_arg_buffers, strict=True):
-                new_buffers[orig_buffer] = new_buffer
+                # Only the buffers that differ are replaced, so that a call
+                # with the buffers of the loop itself replaces nothing.
+                if new_buffer is not orig_buffer:
+                    new_buffers[orig_buffer] = new_buffer
 
         # We shouldn't be calling preprocess() if we are hitting cache, this is
         # an important performance check. Perform the check at the last second
@@ -456,6 +473,10 @@ class CompiledCodeExecutor:
         self.executable = executable
         self.kernel_name_to_buffer_info = kernel_name_to_buffer_info
         self.buffer_intents = buffer_intents
+        self._buffer_views = tuple(kernel_name_to_buffer_info.values())
+        # For each kernel argument, the handle of the last call and the
+        # argument that was built from it.
+        self._exec_argument_cache = [None] * len(self._buffer_views)
 
     @property
     def comm(self):
@@ -466,6 +487,14 @@ class CompiledCodeExecutor:
         return tuple(self.buffer_intents.keys())
 
     def __call__(self, new_buffers: Mapping[ConcreteBuffer, ConcreteBuffer]) -> None:
+        # Code that runs on the host must see the host arrays, so the arguments,
+        # the exchanges and the state updates all use the host device for it.
+        if self.executable.runs_on_host:
+            with pyop3.device.offloading(pyop3.device.HOST_DEVICE):
+                return self._call(new_buffers)
+        return self._call(new_buffers)
+
+    def _call(self, new_buffers: Mapping[ConcreteBuffer, ConcreteBuffer]) -> None:
         """
         Notes
         -----
@@ -479,26 +508,11 @@ class CompiledCodeExecutor:
 
         if not new_buffers:  # shortcut for the most common case
             buffer_intents = self.buffer_intents
-            exec_arguments = self._default_exec_arguments
         else:
             buffer_intents = {
                 new_buffers.get(orig_buffer, orig_buffer): intent
                 for orig_buffer, intent in self.buffer_intents.items()
             }
-            exec_arguments = [
-                self.executable.as_callable_arg(
-                    buf_view.record_new(
-                        buffer=new_buffers.get(buf_view.buffer, buf_view.buffer)
-                    ),
-                    index=i
-                )
-                for i, buf_view in enumerate(self.kernel_name_to_buffer_info.values())
-            ]
-
-        utils.debug_assert(
-            lambda: all(arg is not None for arg in exec_arguments),
-            "Attempting to pass a null pointer to the executable",
-        )
 
         # TODO
         # if self.compiler_parameters.interleave_comp_comm:
@@ -580,8 +594,21 @@ class CompiledCodeExecutor:
         for bcast in broadcasts:
             bcast()
 
-        # Now all the data is correct, compute!
+        # Now all the data is correct, compute! The arguments are built after
+        # the transfers above. A transfer runs on the host and can leave the
+        # host array newer than the array of the current device. Building an
+        # argument copies the newer values to the current device.
+        exec_arguments = self._exec_arguments(new_buffers)
+
+        utils.debug_assert(
+            lambda: all(arg is not None for arg in exec_arguments),
+            "Attempting to pass a null pointer to the executable",
+        )
+
+        device = pyop3.device.get_current_device()
+        device.synchronize()
         self.executable(*exec_arguments)
+        device.synchronize()
 
         for fin in finalizers:
             fin()
@@ -612,20 +639,66 @@ class CompiledCodeExecutor:
     def _(self, buffer: pyop3.buffer.PetscMatBuffer) -> str:
         return "", "<PetscMat>"
 
-    @cached_property
-    def _default_exec_arguments(self) -> tuple[int]:
-        return tuple(
-            self.executable.as_callable_arg(buffer_view, index=i)
-            for i, buffer_view in enumerate(self.kernel_name_to_buffer_info.values())
-        )
+    def _exec_arguments(
+        self, new_buffers: Mapping[ConcreteBuffer, ConcreteBuffer]
+    ) -> list:
+        """Return the kernel arguments for one call.
+
+        Parameters
+        ----------
+        new_buffers
+            The buffers that replace buffers of the loop in this call.
+
+        Returns
+        -------
+        list
+            The arguments, in the order of the kernel arguments.
+
+        Notes
+        -----
+        The handle of every buffer is fetched on every call. Fetching the array
+        of a buffer copies it to the device of the argument if another device
+        has newer values. The argument that is built from a handle is reused
+        while the handle stays the same object.
+        """
+        executable = self.executable
+        cache = self._exec_argument_cache
+        arguments = []
+        for i, buffer_view in enumerate(self._buffer_views):
+            if new_buffers:
+                new_buffer = new_buffers.get(buffer_view.buffer)
+                if new_buffer is not None:
+                    buffer_view = buffer_view.record_new(buffer=new_buffer)
+            handle = executable.argument_handle(buffer_view, i)
+            cached = cache[i]
+            if cached is not None and cached[0] is handle:
+                argument = cached[1]
+            else:
+                argument = executable.handle_as_callable_arg(handle)
+                cache[i] = (handle, argument)
+            arguments.append(argument)
+        return arguments
 
     # NOTE: This is probably very slow to have to do every time - a lot of this can be cached
     # the rest (initial state) can be checked each time
-    @functools.singledispatchmethod
     def _buffer_exchanges(self, buffer: pyop3.buffer.ConcreteBuffer, intent):
+        # An array buffer that is only read and that has valid roots and leaves
+        # needs no exchange. Most buffers of a loop are like this, so this is
+        # tested before the dispatch on the buffer type, which is slow.
+        if (
+            intent == READ
+            and isinstance(buffer, pyop3.buffer.ArrayBuffer)
+            and buffer._roots_valid
+            and buffer._leaves_valid
+        ):
+            return _NO_EXCHANGES
+        return self._buffer_exchanges_by_type(buffer, intent)
+
+    @functools.singledispatchmethod
+    def _buffer_exchanges_by_type(self, buffer: pyop3.buffer.ConcreteBuffer, intent):
         utils.raise_missing_dispatch_handler(buffer)
 
-    @_buffer_exchanges.register
+    @_buffer_exchanges_by_type.register
     def _(self, buffer: pyop3.buffer.ArrayBuffer, intent):
         initializers, reductions, bcasts, finalizers = [], [], [], []
 
@@ -633,7 +706,7 @@ class CompiledCodeExecutor:
         # leaf points then we don't need to do a reduction. Along similar lines we could
         # also create custom SFs for different parloops depending on the access pattern.
 
-        if intent in {READ, RW, MAX_RW, MIN_RW}:
+        if intent in _INTENTS_NEEDING_VALID_DATA:
             # Make sure everything is up-to-date before we compute
             if not buffer._roots_valid:
                 initializers.append(buffer.sync_roots_begin)
@@ -654,12 +727,12 @@ class CompiledCodeExecutor:
             initializers.append(lambda: setattr(buffer, "_pending_reduction", None))
 
         # reductions
-        if intent in {INC, MAX_RW, MAX_WRITE, MIN_RW, MIN_WRITE}:
+        if intent in _REDUCTION_INTENTS:
             # We don't need to update roots if performing the same reduction
             # again. For example we can increment into a buffer as many times
             # as we want. The reduction only needs to be done when the
             # data is read. This only applies to non-RW reductions.
-            if intent not in {MAX_RW, MIN_RW} and buffer._pending_reduction == intent:
+            if intent not in _RW_REDUCTION_INTENTS and buffer._pending_reduction == intent:
                 pass
             else:
                 # We assume that all points are visited, and therefore that
@@ -680,8 +753,10 @@ class CompiledCodeExecutor:
                     nil = pyop3.dtypes.dtype_limits(buffer.dtype).min
 
                 def _init_nil():
-                    # Use _current_device_array to avoid inc-ing the buffer state
-                    np.ravel(buffer._current_device_array)[buffer.sf.ileaf] = nil
+                    ileaf = buffer.sf.ileaf
+                    if len(ileaf) > 0:
+                        # Use _current_device_array to avoid inc-ing the buffer state
+                        np.ravel(buffer._current_device_array)[ileaf] = nil
 
                 reductions.append(_init_nil)
 
@@ -694,7 +769,7 @@ class CompiledCodeExecutor:
 
         return initializers, reductions, bcasts, finalizers
 
-    @_buffer_exchanges.register
+    @_buffer_exchanges_by_type.register
     def _(self, buffer: pyop3.buffer.PetscMatBuffer, intent):
         begin_insns = []
         end_insns = []

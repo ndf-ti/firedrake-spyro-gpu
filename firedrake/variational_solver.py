@@ -451,7 +451,7 @@ class NonlinearVariationalSolver(OptionsManager, NonlinearVariationalSolverMixin
         self.snes = PETSc.SNES().create(comm=problem.dm.comm)
 
         self._ctx = ctx
-        self._work = problem.u_restrict.function_space().template_vec.duplicate()
+        self._work = problem.u_restrict.dat._work_vec.duplicate()
         self.snes.setDM(problem.dm)
         if marking_callback is not None:
             self.set_marking_callback(marking_callback)

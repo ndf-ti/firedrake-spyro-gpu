@@ -363,6 +363,9 @@ class BaseFormAssembler(AbstractFormAssembler):
         self._diagonal = diagonal
         self._weight = weight
         self._allocation_integral_types = allocation_integral_types
+        # The assembled 1-forms that are operands of other nodes of the DAG.
+        # They are kept so that repeated assembly reuses their storage.
+        self._intermediate_tensors = {}
 
     def allocate(self):
         rank = len(self._form.arguments())
@@ -437,10 +440,18 @@ class BaseFormAssembler(AbstractFormAssembler):
 
         """
         def visitor(e, *operands):
-            t = tensor if e is self._form else None
             # Deal with 2-form bcs inside the visitor
             bcs = self._bcs if isinstance(e, ufl.BaseForm) and len(e.arguments()) == 2 else ()
-            return self.base_form_assembly_visitor(e, t, bcs, *operands)
+            if e is self._form:
+                return self.base_form_assembly_visitor(e, tensor, bcs, *operands)
+            # A 1-form that is an operand of another node is assembled into the
+            # tensor of the previous assembly, so that it is allocated only once.
+            is_one_form = isinstance(e, ufl.Form) and len(e.arguments()) == 1
+            t = self._intermediate_tensors.get(e) if is_one_form else None
+            result = self.base_form_assembly_visitor(e, t, bcs, *operands)
+            if is_one_form:
+                self._intermediate_tensors[e] = result
+            return result
 
         # DAG assembly: traverse the DAG in a post-order fashion and evaluate the node on the fly.
         visited = {}
@@ -1065,6 +1076,10 @@ class ParloopFormAssembler(FormAssembler):
         mesh = self._form.ufl_domains()[0]
         pyop3_compiler_parameters = {"optimize": True}
         pyop3_compiler_parameters.update(self._pyop3_compiler_parameters)
+        # TSFC compiles the local kernel to an Impero tree when its backend is
+        # GEM, and only the GEM backend of pyop3 can compile that tree.
+        if self._form_compiler_params.get("backend") == "gem":
+            pyop3_compiler_parameters.setdefault("backend", "gem")
 
         if tensor is None:
             tensor = self.allocate()

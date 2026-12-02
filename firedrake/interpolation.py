@@ -281,6 +281,14 @@ class Interpolator(abc.ABC):
         self.default_missing_val = expr.options.default_missing_val
         self.access = expr.options.access
 
+        self._callables = {}
+        """Callables that assemble a rank-1 interpolation into a given tensor.
+
+        The keys are made from the identity of the tensor and from the
+        assembly options. Each value is a pair of the tensor and the callable,
+        which keeps the tensor alive so that its identity is not reused.
+        """
+
     @abc.abstractmethod
     def _get_callable(
         self,
@@ -386,7 +394,23 @@ class Interpolator(abc.ABC):
             )
             return ImplicitMatrix(self.ufl_interpolate, ctx, bcs=bcs)
 
-        result = self._get_callable(tensor=tensor, bcs=bcs, mat_type=mat_type, sub_mat_type=sub_mat_type, pyop3_compiler_parameters=pyop3_compiler_parameters)()
+        if self.rank == 1 and tensor is not None:
+            # A time loop assembles the same interpolation into the same
+            # tensor at every step. The loops are built once for each tensor
+            # and set of options, and are reused after that.
+            key = (id(tensor), tuple(bcs or ()), mat_type, sub_mat_type, tuplify(pyop3_compiler_parameters or {}))
+            if key not in self._callables:
+                self._callables[key] = (tensor, self._get_callable(
+                    tensor=tensor, bcs=bcs, mat_type=mat_type, sub_mat_type=sub_mat_type,
+                    pyop3_compiler_parameters=pyop3_compiler_parameters,
+                ))
+            _, interpolation_callable = self._callables[key]
+        else:
+            interpolation_callable = self._get_callable(
+                tensor=tensor, bcs=bcs, mat_type=mat_type, sub_mat_type=sub_mat_type,
+                pyop3_compiler_parameters=pyop3_compiler_parameters,
+            )
+        result = interpolation_callable()
 
         if self.rank == 2:
             # Assembling the operator

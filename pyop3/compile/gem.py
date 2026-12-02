@@ -157,6 +157,33 @@ class GemExecutable(Executable):
         with offloading(self.argument_devices[index]):
             return _as_memref(buffer_view.handle)
 
+    def argument_handle(self, buffer_view: Any, index: int) -> Any:
+        """Return the array of a kernel argument on the device of that argument.
+
+        Parameters
+        ----------
+        buffer_view
+            The buffer of the argument and its nest indices.
+        index
+            The position of the argument in the kernel arguments.
+
+        Returns
+        -------
+        Any
+            The array, which is brought up to date on the device that the
+            argument is placed on.
+        """
+        device = self.argument_devices[index]
+        buffer = buffer_view.buffer
+        if type(buffer) is pyop3.buffer.ArrayBuffer:
+            return buffer._device_array(device)
+        with offloading(device):
+            return buffer_view.handle
+
+    @staticmethod
+    def handle_as_callable_arg(handle: Any) -> Any:
+        return _as_memref(handle)
+
 # TODO: use overloadedexpressionevaluator
 @functools.singledispatch
 def _lower_expr(obj: Any, /, *args, **kwargs) -> pym.Expression:

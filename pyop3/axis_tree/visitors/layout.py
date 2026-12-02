@@ -20,7 +20,9 @@ from pyop3.axis_tree.tree import (  # TODO: move this to visitors?
     full_shape,
     replace_exprs,
 )
+from pyop3.axis_tree._tree_cy import set_section_dofs
 from pyop3.cache import memory_cache
+from pyop3.device import HOST_DEVICE
 from pyop3.dtypes import IntType
 from pyop3.expr import (
     AxisVar,
@@ -277,9 +279,11 @@ def _compute_layouts_cached(axis_tree: AxisTree) -> idict[ConcretePathT, Express
             # we can use this to build a new sf mapping between offsets
             section = PETSc.Section().create(comm=offset_pt_sf.comm)
             section.setChart(0, offset_dat.axes.local_size)
-            for pt, off in enumerate(offset_dat.data_ro):
-                section.setDof(pt, sizes[pt])
-                section.setOffset(pt, off)
+            # The offsets and sizes are read on the host, also when the
+            # current device is a GPU.
+            offsets = HOST_DEVICE.asarray(offset_dat.data_ro)
+            sizes = HOST_DEVICE.asarray(sizes)[:len(offsets)]
+            set_section_dofs(section, sizes, offsets)
 
             new_sf = pyop3.sf.create_petsc_section_sf(offset_pt_sf.sf, section)
             offset_sfs.append(pyop3.sf.StarForest(new_sf, axis_tree.comm))

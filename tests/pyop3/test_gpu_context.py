@@ -8,7 +8,10 @@ except ImportError as err:
 
 
 import pyop3 as op3
-from firedrake import Function, FunctionSpace, UnitSquareMesh
+from firedrake import (
+    Function, FunctionSpace, SpatialCoordinate, UnitSquareMesh, VertexOnlyMesh,
+    assemble, interpolate,
+)
 
 
 HOST = op3.HOST_DEVICE
@@ -36,7 +39,7 @@ def g(space):
 
 def state(func, device):
     """Shorthand for reading buffer state on a given device."""
-    return func.dat.buffer.state[device]
+    return func.dat.buffer._state.get(device, STATE_NOT_CREATED)
 
 
 class TestInitialState:
@@ -94,6 +97,14 @@ class TestOffloadingArraysUpdated:
             g.dat.assign(23, eager=True, eager_strategy="array")
         assert (g.dat.data_ro == 23).all()
 
+    def test_gpu_data_rw_copied_from_host(self, g):
+        '''Data on CUDAGPU is updated before a read-write access'''
+        with op3.offloading(CUDAGPU):
+            g.dat.data_wo[...] = 1
+        g.dat.data_wo[...] = 2
+        with op3.offloading(CUDAGPU):
+            assert (g.dat.data_rw == 2).all()
+
     def test_gpu_data_wo_copied_to_host(self, g):
         ''' Data on CPU is updated when in CPU context'''
         with op3.offloading(CUDAGPU):
@@ -121,6 +132,33 @@ class TestDeviceArrayDuplication:
         """ Buffer maintains device context when exact copy"""
         with op3.offloading(CUDAGPU):
             k = Function(space)
+            k.dat.data_wo[...] = 7
             k_dup_buffer = k.dat.buffer.duplicate(copy=True)
             assert isinstance(k_dup_buffer.data_ro, cp.ndarray)
-            assert k_dup_buffer.get_array() is k.dat.buffer.get_array()
+            assert k_dup_buffer.data_ro is not k.dat.buffer.data_ro
+            assert (k_dup_buffer.data_ro == k.dat.buffer.data_ro).all()
+
+
+class TestVertexOnlyMeshOffloading:
+    """A vertex-only mesh can be created and used while a GPU is the current device."""
+
+    points = [[0.1, 0.2], [0.5, 0.5], [0.9, 0.3], [0.35, 0.75]]
+
+    def test_interpolate_onto_vertex_only_mesh(self, mesh):
+        """Interpolation onto the points runs on the GPU and is exact for P2."""
+        x, y = SpatialCoordinate(mesh)
+        f = Function(FunctionSpace(mesh, "P", 2)).interpolate(x**2 + y)
+        with op3.offloading(CUDAGPU):
+            vom = VertexOnlyMesh(mesh, self.points)
+            values = assemble(interpolate(f, FunctionSpace(vom, "DG", 0)))
+            assert isinstance(values.dat.data_ro, cp.ndarray)
+            result = HOST.asarray(values.dat.data_ro)
+            coords = HOST.asarray(vom.coordinates.dat.data_ro)
+        np.testing.assert_allclose(result, coords[:, 0]**2 + coords[:, 1])
+
+    def test_input_ordering(self, mesh):
+        """The input ordering of the points can be created on the GPU."""
+        with op3.offloading(CUDAGPU):
+            vom = VertexOnlyMesh(mesh, self.points)
+            coords = HOST.asarray(vom.input_ordering.coordinates.dat.data_ro)
+        np.testing.assert_allclose(coords, self.points)

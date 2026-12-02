@@ -233,6 +233,7 @@ class ImplicitMatrix(MatrixBase):
         self.petscmat.setSizes((ctx.row_sizes, ctx.col_sizes),
                                bsize=ctx.block_size)
         self.petscmat.setPythonContext(ctx)
+        self.petscmat.setVecType(op3.device.get_current_device().petsc_vec_type)
         if options_prefix is not None:
             self.petscmat.setOptionsPrefix(options_prefix)
         self.petscmat.setUp()

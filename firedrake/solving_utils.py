@@ -578,7 +578,8 @@ class _SNESContext:
         # don't think ctx._x.dat knows enough about changes. This could be
         # done according to the vec state.
         if ctx._x.dat._work_vec.handle != X.handle:
-            ctx._x.dat.data_wo[...] = X.array_r.reshape((-1, *ctx._x.dat.axes.block_shape))
+            with ctx._x.dat.vec_wo as x_:
+                X.copy(x_)
 
         if ctx._pre_function_callback is not None:
             ctx._pre_function_callback(X)
@@ -597,10 +598,12 @@ class _SNESContext:
         # Make sure all owned values are fully updated before yielding to PETSc
         ctx._F.dat.buffer.sync_roots()
 
-        # F may not be the same vector as self._F, so copy
-        # residual out to F.
-        if ctx._F.dat._work_vec.handle != F.handle:
-            F.array_w[...] = ctx._F.dat.data_ro.flatten()
+        # PETSc reads F from the memory behind the work vector of self._F, and
+        # entering its vec context brings that memory up to date. F may also be
+        # a different vector from self._F, so copy the residual out to F.
+        with ctx._F.dat.vec_ro as f_:
+            if f_.handle != F.handle:
+                f_.copy(F)
 
     @staticmethod
     def form_jacobian(snes, X, J, P):

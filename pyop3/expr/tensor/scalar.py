@@ -13,7 +13,7 @@ from pyop3 import exceptions as exc
 from pyop3.axis_tree.tree import UNIT_AXIS_TREE
 from pyop3.buffer import AbstractBuffer, ArrayBuffer
 from pyop3.sf import single_star_sf
-from pyop3.device import get_current_device
+from pyop3.device import HOST_DEVICE, get_current_device
 
 from .base import Tensor
 
@@ -137,7 +137,9 @@ class Scalar(Tensor):
 
     @property
     def value(self):
-        return utils.just_one(self.buffer.data_ro)
+        # Return a host number on every device: a value read from a device
+        # array would be a zero-dimensional device array, not a number.
+        return utils.just_one(HOST_DEVICE.asarray(self.buffer.data_ro))
 
     # {{{ arithmetic
 

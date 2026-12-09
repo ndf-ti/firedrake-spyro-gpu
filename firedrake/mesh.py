@@ -38,6 +38,7 @@ from pyop3.mpi import (
 from pyop3.cache import memory_cache, with_self_heavy_cache, cached_method
 from pyop3.pyop2_utils import as_tuple, tuplify
 import pyop3 as op3
+from pyop3.device import on_host
 from pyop3.utils import pairwise, steps, debug_assert, just_one, single_valued, readonly
 from finat.element_factory import as_fiat_cell
 import petsctools
@@ -1754,7 +1755,7 @@ class AbstractMeshTopology(abc.ABC):
         if self.comm.size == 1:
             return op3.sf.local_sf(self.num_points, self.comm)
         else:
-            return op3.StarForest(self.topology_dm.getPointSF(), self.num_points)
+            return op3.StarForest(self.topology_dm.getPointSF(), self.comm)
 
     @property
     def topology(self):
@@ -3320,6 +3321,7 @@ class VertexOnlyMeshTopology(AbstractMeshTopology):
     """
 
     @PETSc.Log.EventDecorator()
+    @on_host
     def __init__(self, swarm, parentmesh, name, reorder, input_ordering_swarm=None, perm_is=None, distribution_name=None, permutation_name=None):
         """Initialise a mesh topology.
 
@@ -4509,6 +4511,7 @@ def make_mesh_from_mesh_topology(topology, name, tolerance=0.5):
 
 
 @PETSc.Log.EventDecorator()
+@on_host
 def make_vom_from_vom_topology(topology, name, tolerance=0.5):
     """Make `VertexOnlyMesh` from a mesh topology.
 
@@ -4887,6 +4890,7 @@ class MissingPointsBehaviour(enum.Enum):
 
 
 @PETSc.Log.EventDecorator()
+@on_host
 def VertexOnlyMesh(mesh, vertexcoords, reorder=None, missing_points_behaviour='error',
                    tolerance=None, redundant=True, name=None):
     """

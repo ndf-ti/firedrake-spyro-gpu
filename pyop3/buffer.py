@@ -623,8 +623,12 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
     # }}}
 
     # {{{ parallel communication
+    @_not_in_flight
     def sync_roots(self) -> None:
         """Update roots."""
+        # Without a pending reduction the roots are already valid.
+        if self._roots_valid:
+            return
         self.sync_roots_begin()
         self.sync_roots_end()
 
@@ -683,6 +687,8 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
         This routine does not modify any parallel state-tracking variables.
 
         """
+        if not self.sf.has_communication:
+            return
         self._lock_current_device()
         self.sf.reduce_begin(self._current_device_array, op)
 
@@ -693,12 +699,22 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
         This routine does not modify any parallel state-tracking variables.
 
         """
+        if not self.sf.has_communication:
+            return
         self.sf.reduce_end(self._current_device_array, op)
         self._update_device_arrays()
         self._unlock_current_device()
 
+    @_not_in_flight
     def sync_leaves(self) -> None:
         """Update leaves."""
+        assert self._roots_valid, "Must call sync_roots() beforehand"
+        if self._leaves_valid:
+            return
+        if not self.sf.has_communication:
+            # No rank has leaves, so there is nothing to broadcast.
+            self._leaves_valid = True
+            return
         self.sync_leaves_begin()
         self.sync_leaves_end()
 
@@ -751,6 +767,8 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
         This routine does not modify any parallel state-tracking variables.
 
         """
+        if not self.sf.has_communication:
+            return
         self._lock_current_device()
         self.sf.broadcast_begin(self._current_device_array, MPI.REPLACE)
 
@@ -761,6 +779,8 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
         This routine does not modify any parallel state-tracking variables.
 
         """
+        if not self.sf.has_communication:
+            return
         self.sf.broadcast_end(self._current_device_array, MPI.REPLACE)
         self._update_device_arrays()
         self._unlock_current_device()
@@ -815,8 +835,28 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
 
     @property
     def _current_device_array(self) -> pyop3.types.DeviceArrayT:
-        current_device = get_current_device()
-        last_updated_device = max(self._state, key=self._state.get)
+        return self._device_array(get_current_device())
+
+    def _device_array(self, current_device: Device) -> pyop3.types.DeviceArrayT:
+        """Return the array of this buffer on a device.
+
+        Parameters
+        ----------
+        current_device
+            The device that the array is wanted on.
+
+        Returns
+        -------
+        pyop3.types.DeviceArrayT
+            The array, after newer values of another device were copied to it.
+        """
+        states = self._state
+        if current_device in self._device_arrays_private and (
+            len(states) == 1 or states[current_device] == max(states.values())
+        ):
+            return self._device_arrays_private[current_device]
+
+        last_updated_device = max(states, key=states.get)
 
         if current_device in self._device_arrays_private:
             if self._state[current_device] == self.state:
@@ -824,18 +864,22 @@ class ArrayBuffer(AbstractArrayBuffer, ConcreteBuffer):
                 pass
             else:
                 assert not self.constant
+                last_updated_device.synchronize()
                 new_values = current_device.asarray(
                     self._device_arrays_private[last_updated_device]
                 )
                 self._device_arrays_private[current_device][...] = new_values
+                current_device.synchronize()
                 self._state[current_device] = self.state
 
         # First time seeing the current device - allocate and insert, don't copy
         else:
+           last_updated_device.synchronize()
            new_values = current_device.asarray(
                self._device_arrays_private[last_updated_device], 
                constant=self.constant
            )
+           current_device.synchronize()
            self._device_arrays_private[current_device] = new_values
            self._state[current_device] = self.state
 

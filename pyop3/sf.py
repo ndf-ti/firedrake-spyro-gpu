@@ -67,6 +67,11 @@ class AbstractStarForest(pyop3.obj.Object):
     def num_ghost(self) -> AxisComponentRegionSizeT:
         pass
 
+    @property
+    @abc.abstractmethod
+    def has_communication(self) -> bool:
+        """Whether any rank has leaves, so that exchanges move any values."""
+
     @abc.abstractmethod
     def broadcast_begin(self, *args):
         pass
@@ -105,6 +110,13 @@ class StarForest(AbstractStarForest):
     def __init__(self, sf, comm) -> None:
         object.__setattr__(self, "sf", sf)
         object.__setattr__(self, "_comm", comm)
+        # Creating the star forest is collective, so the leaves of all ranks
+        # can be counted here, over the communicator of the PETSc star forest.
+        object.__setattr__(
+            self,
+            "_has_communication",
+            sf.getComm().tompi4py().allreduce(self.nleaves) > 0,
+        )
 
     # }}}
 
@@ -194,6 +206,10 @@ class StarForest(AbstractStarForest):
     @property
     def nleaves(self):
         return len(self.ileaf)
+
+    @property
+    def has_communication(self) -> bool:
+        return self._has_communication
 
 
 
@@ -316,6 +332,10 @@ class NullStarForest(AbstractStarForest):
     @property
     def num_ghost(self) -> int:
         return 0
+
+    @property
+    def has_communication(self) -> bool:
+        return False
 
     def broadcast_begin(self, *args):
         pass

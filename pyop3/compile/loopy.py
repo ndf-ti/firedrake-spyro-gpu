@@ -64,6 +64,9 @@ LOOPY_LANG_VERSION = (2018, 2)
 
 @dataclasses.dataclass
 class LoopyExecutable(Executable):
+    # The loopy backend generates C code for the CPU.
+    runs_on_host = True
+
 
     translation_unit: lp.TranslationUnit
     petsc_events: tuple
@@ -127,6 +130,10 @@ class LoopyExecutable(Executable):
     @staticmethod
     def as_callable_arg(buffer_view: Any, /, **kwargs) -> int:
         return _handle_as_callable_arg(buffer_view.handle)
+
+    @staticmethod
+    def handle_as_callable_arg(handle: Any) -> int:
+        return _handle_as_callable_arg(handle)
 
 
 @functools.singledispatch
@@ -516,7 +523,7 @@ class LoopyCompiler(Pyop3Compiler):
             depends_on=self._depends_on,
         )
         self._add_instruction(cinsn)
-        self._last_insn_id = insn.id
+        self._last_insn_id = cinsn.id
 
 
     def add_temporary(self, prefix="t", dtype=IntType, *, shape=(), initializer: np.ndarray = None, read_only: bool = False) -> str:
@@ -897,6 +904,8 @@ class LoopyCompiler(Pyop3Compiler):
 
         # FIXME:
         blocked = False
+
+        from pyop3.compile.core import _petsc_mat_add, _petsc_mat_load, _petsc_mat_store
 
         # hacky
         myargs = [

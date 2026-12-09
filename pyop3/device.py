@@ -4,6 +4,7 @@ import contextvars
 import ctypes
 import functools
 import numbers
+import os
 from typing import Any
 
 import numpy as np
@@ -45,6 +46,16 @@ class Device(abc.ABC):
 
     private_address_space: int | None = None
     """The address space of the temporaries of one thread, or `None` for the default address space."""
+
+    petsc_vec_type: str
+    """The PETSc vector type for data on this device."""
+
+    def synchronize(self) -> None:
+        """Wait until all the work that is queued on this device has finished.
+
+        The host executes its work immediately, so this does nothing for the
+        host.
+        """
 
     @abc.abstractmethod
     def asarray(self, arr, *, constant=False):
@@ -90,6 +101,7 @@ class CPU(Device):
     - Plausible to have multiple CPUs, functionally similar to having GPU
     """
     name = "CPU"
+    petsc_vec_type = "standard"
 
     # NOTE: We want to make sure we don't do a copy here
     def asarray(self, arr, *, constant=False):
@@ -161,7 +173,7 @@ class GPU(Device):
 
         if GPU._selected_device_id is None:
             self.cp.cuda.Device(device_id).use()
-            ctypes.CDLL(f"lib{self.runtime_library}.so").mgpuSetDefaultDevice(ctypes.c_int32(device_id))
+            _load_runtime_library(self.runtime_library).mgpuSetDefaultDevice(ctypes.c_int32(device_id))
 
             # This method runs before all other GPU streams so MLIR and CuPy should
             # default here. Hacky way to force MLIR and CuPy to act on same stream
@@ -178,6 +190,16 @@ class GPU(Device):
         self.device_id = device_id
 
         DEVICE_TO_ARRAY_TYPE[self] = cp.ndarray
+
+    def synchronize(self) -> None:
+        """Wait until all the work that is queued on this GPU has finished.
+
+        CuPy and the MLIR runtime share one stream, but PETSc queues its work on
+        its own streams, which do not wait for that stream. Synchronizing the
+        whole device makes sure that the work of one library has finished
+        before another library uses its results.
+        """
+        self.cp.cuda.Device(self.device_id).synchronize()
 
     def __eq__(self, other: Any, /) -> bool:
         return type(other) is type(self) and other.device_id == self.device_id
@@ -213,6 +235,7 @@ class CUDAGPU(GPU):
     """An NVIDIA GPU that is driven through CuPy and the MLIR CUDA runtime"""
 
     name = "CudaGPU"
+    petsc_vec_type = "cuda"
     runtime_library = "mlir_cuda_runtime"
     is_hip = False
 
@@ -226,6 +249,7 @@ class AMDGPU(GPU):
     """An AMD GPU that is driven through a ROCm build of CuPy and the MLIR ROCm runtime"""
 
     name = "AMDGPU"
+    petsc_vec_type = "hip"
     runtime_library = "mlir_rocm_runtime"
     is_hip = True
     # AMDGPU requires each alloca to be in the private address space. NVPTX
@@ -237,6 +261,35 @@ class AMDGPU(GPU):
         """The name of the GPU architecture without its target features"""
         name = self.cp.cuda.runtime.getDeviceProperties(self.device_id)["gcnArchName"]
         return name.decode().split(":")[0]
+
+
+def _load_runtime_library(name: str) -> ctypes.CDLL:
+    """Load the MLIR GPU runtime that the kernels link against.
+
+    The kernels find the runtime through the ``-L`` directories of
+    ``pyop3.config.extra_ldflags``, which need not be on the search path of
+    the dynamic loader. The runtime is therefore searched for in these
+    directories first, then in the default directories of the loader.
+
+    Parameters
+    ----------
+    name
+        The name of the runtime, as given to ``-l``.
+
+    Returns
+    -------
+    ctypes.CDLL
+        The loaded runtime.
+    """
+    import pyop3.config
+
+    filename = f"lib{name}.so"
+    paths = (
+        os.path.join(flag[2:], filename)
+        for flag in pyop3.config.extra_ldflags
+        if flag.startswith("-L")
+    )
+    return ctypes.CDLL(next(filter(os.path.exists, paths), filename))
 
 
 def _node_local_rank() -> int:

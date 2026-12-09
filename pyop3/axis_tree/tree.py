@@ -31,7 +31,7 @@ from pyop3 import utils
 from pyop3.cache import cached_method, memory_cache
 from pyop3.collections import OrderedFrozenSet, OrderedSet, StrictlyUniqueDict
 from pyop3.constants import DECIDE
-from pyop3.device import on_host
+from pyop3.device import HOST_DEVICE, on_host
 from pyop3.dtypes import IntType
 from pyop3.exceptions import Pyop3Exception
 from pyop3.labeled_tree import (
@@ -51,6 +51,7 @@ from pyop3.sf import (
     StarForest,
     single_star_sf,
 )
+from ._tree_cy import set_section_dofs
 from pyop3.utils import (
     deprecated,
     has_unique_entries,
@@ -1537,13 +1538,12 @@ class AxisTree(MutableLabeledTreeMixin, AbstractUnindexedAxisTree, AbstractNonUn
 
         size_dat = Dat.empty(axis.linearize(component_label).regionless(), dtype=IntType)
         size_dat.assign(size_expr, eager=True, eager_strategy="compile")
-        sizes = size_dat.buffer.data_ro
+        # The sizes are read on the host, also when the current device is a GPU.
+        sizes = HOST_DEVICE.asarray(size_dat.buffer.data_ro)
 
         section = PETSc.Section().create(comm=self.comm)
         section.setChart(0, component.local_size)
-        for point in range(component.local_size):
-            section.setDof(point, sizes[point])
-
+        set_section_dofs(section, sizes)
         section.setUp()
         return section
 
@@ -1960,7 +1960,7 @@ class IndexedAxisTree(AbstractNonUnitAxisTree, AbstractIndexedAxisTree):
                     indices_dat[p].assign(just_one(self[p].leaf_subst_layouts.values())),
                     eager=True,
                 )
-        indices = np.unique(np.sort(indices_dat.buffer.data_ro))
+        indices = _sorted_unique(indices_dat.buffer.data_ro)
 
         if not include_ghosts:
             mask = indices < self.unindexed.buffer_size(include_ghosts=False)
@@ -1981,13 +1981,9 @@ class IndexedAxisTree(AbstractNonUnitAxisTree, AbstractIndexedAxisTree):
             start = indices[0]
             maybe_slice = slice(start, start+1, 1)
         else:
-            step = indices[1] - indices[0]
-            for i in range(1, len(indices)-1):
-                if indices[i+1] - indices[i] != step:
-                    # non-const step, abort and use indices
-                    break
-            else:
-                maybe_slice = slice(indices[0], indices[-1]+1, step)
+            steps = np.diff(indices)
+            if np.all(steps == steps[0]):
+                maybe_slice = slice(indices[0], indices[-1]+1, steps[0])
 
         # The above operation is rank-local - some ranks may have no indices
         # and hence think that they can use a slice. Allreduce here for
@@ -2207,6 +2203,34 @@ def _match_target_rec(source_axes, target_axes, target_set, *, source_path, targ
     return utils.freeze(matching_target)
 
 
+def _sorted_unique(array: np.ndarray) -> np.ndarray:
+    """Return the sorted values of an array, each value once.
+
+    The result is the same as ``np.unique(array)``. The indices of a buffer
+    are usually sorted without duplicates already, which is cheap to test, so
+    they are then returned without a copy. Otherwise, the array is sorted and
+    neighbouring duplicates are removed. For arrays with millions of entries,
+    both ways are much faster than ``np.unique``, which uses a hash table.
+
+    Parameters
+    ----------
+    array
+        A one-dimensional array of integers.
+
+    Returns
+    -------
+    np.ndarray
+        The sorted values without duplicates.
+    """
+    if np.all(array[1:] > array[:-1]):
+        return array
+    array = np.sort(array)
+    keep = np.empty(len(array), dtype=bool)
+    keep[:1] = True
+    np.not_equal(array[1:], array[:-1], out=keep[1:])
+    return array[keep]
+
+
 @pyop3.record.frozenrecord()
 class AxisForest(LoopContextFreeAxisTreeLike):
     """A collection of equivalent axis trees.
@@ -2284,8 +2308,20 @@ class AxisForest(LoopContextFreeAxisTreeLike):
         return utils.single_valued(t.region_set for t in self)
 
     def buffer_slice(self, *, include_ghosts: bool):
+        if include_ghosts:
+            return self._buffer_slice_with_ghosts
+        return self._buffer_slice_without_ghosts
+
+    @cached_property
+    def _buffer_slice_with_ghosts(self) -> slice | np.ndarray:
         return utils.single_valued(
-            t.buffer_slice(include_ghosts=include_ghosts) for t in self
+            t.buffer_slice(include_ghosts=True) for t in self
+        )
+
+    @cached_property
+    def _buffer_slice_without_ghosts(self) -> slice | np.ndarray:
+        return utils.single_valued(
+            t.buffer_slice(include_ghosts=False) for t in self
         )
 
     def buffer_size(self, *, include_ghosts: bool) -> int:
@@ -2298,7 +2334,7 @@ class AxisForest(LoopContextFreeAxisTreeLike):
             t._buffer_indices(include_ghosts=include_ghosts) for t in self
         )
 
-    @property
+    @cached_property
     def block_shape(self) -> tuple[int, ...]:
         # Must use the shortest available block shape
         block_shapes = tuple(tree.block_shape for tree in self)

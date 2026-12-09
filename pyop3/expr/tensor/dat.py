@@ -142,8 +142,11 @@ class Dat(Tensor):
         if isinstance(self.buffer, pyop3.buffer.AbstractArrayBuffer):
             assert len(self.buffer.shape) == 1
 
-        # Lazily allocated PETSc Vecs (and state tracking)
-        self._lazy_work_vec = None
+        # Lazily allocated PETSc Vecs, one for each device (and state tracking)
+        self._work_vecs = {}
+        # The device arrays behind the CUDA work vectors. PETSc does not own
+        # this memory, so the arrays must stay alive while the vectors exist.
+        self._work_vec_arrays = {}
         self._work_vec_buffer_state = None
         self._vec_context_is_active = False
 
@@ -501,6 +504,16 @@ class Dat(Tensor):
         # Make sure all root values are correct
         self.buffer.sync_roots()
 
+        # The work vector views the array of the current device, so that array
+        # must be current before PETSc reads it.
+        self.buffer._current_device_array
+        if self._work_vec_is_on_device:
+            pyop3.device.get_current_device().synchronize()
+            # Tell PETSc that the device copy is the valid one. The write
+            # access mode marks it as valid without a copy.
+            handle = self._work_vec.getCUDAHandle("w")
+            self._work_vec.restoreCUDAHandle(handle, "w")
+
         # The block size may change between invocations
         # TODO: Should reset it back at the end
         block_size = np.prod(block_shape, dtype=int) 
@@ -547,6 +560,8 @@ class Dat(Tensor):
 
         self._vec_context_is_active = False
         self.buffer.unfreeze()
+        # The PETSc operations in the context can still run on the GPU.
+        pyop3.device.get_current_device().synchronize()
 
         # TODO: It would be nice to somehow disable the work vec, so it cannot be used from now
         # We could use VecPlaceArray/VecResetArray for this?
@@ -556,33 +571,56 @@ class Dat(Tensor):
         else:
             # We don't set 'self.buffer.state = self._work_vec.getState()' because
             # we don't trust PETSc to exhaustively track all modifications.
+            if self._work_vec_is_on_device:
+                # PETSc may have changed its host copy. The read access mode
+                # copies it to the device array if it is newer.
+                handle = self._work_vec.getCUDAHandle("r")
+                self._work_vec.restoreCUDAHandle(handle, "r")
             self.buffer.state = max(self._work_vec.stateGet(), self.buffer.state+1)
             self.buffer._leaves_valid = False
 
     @property
+    def _work_vec_is_on_device(self) -> bool:
+        """Whether the work vector of the current device is a CUDA vector."""
+        return pyop3.device.get_current_device() is not pyop3.device.HOST_DEVICE
+
+    @property
     def _work_vec(self) -> PETSc.Vec:
-        if self._lazy_work_vec is None:
+        """The PETSc vector over the owned values of this Dat on the current device.
+
+        On the host the vector views the NumPy array of the buffer. On a CUDA
+        device it is a CUDA vector over the CuPy array of the buffer, so PETSc
+        operates on the device memory without copies.
+        """
+        device = pyop3.device.get_current_device()
+        if device not in self._work_vecs:
             # Don't use 'self.data_ro' etc because we want control over the parallel
             # correctness flags and such
             indices = self.axes.buffer_slice(include_ghosts=False)
+            if not isinstance(indices, slice):
+                raise NotImplementedError
             array = self.buffer._current_device_array[indices]
-            contiguous = isinstance(indices, slice)
+            block_size = np.prod(self.axes.block_shape, dtype=int)
 
-            block_size = np.prod(self.axes.block_shape, dtype=int) 
-
-            if contiguous:
+            if self._work_vec_is_on_device:
+                # PETSc keeps its own host copy for operations that run on the
+                # host. petsc4py needs that array to be given explicitly.
+                host_array = np.empty(array.size, dtype=array.dtype)
+                vec = PETSc.Vec().createCUDAWithArrays(
+                    cpuarray=host_array,
+                    cudahandle=array.data.ptr,
+                    size=(array.size, None),
+                    bsize=block_size,
+                    comm=self.comm,
+                )
+                self._work_vec_arrays[device] = (array, host_array)
+            else:
                 vec = PETSc.Vec().createWithArray(
                     array, (array.size, None), block_size, self.comm
                 )
-            else:
-                raise NotImplementedError
-                # vec = PETSc.Vec().create(self.comm)
-                # vec_type = PETSc.Vec.Type.SEQ if self.comm.size == 1 else PETSc.Vec.Type.MPI
-                # vec.setType(vec_type)
-                # vec.setSizes(sizes, block_size)
-            self._lazy_work_vec = vec
+            self._work_vecs[device] = vec
 
-        return self._lazy_work_vec
+        return self._work_vecs[device]
 
     @property
     def norm(self) -> numbers.Real:

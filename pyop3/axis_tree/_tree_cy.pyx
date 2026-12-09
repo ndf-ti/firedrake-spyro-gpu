@@ -5,6 +5,48 @@ from petsctools cimport cpetsc
 from petsctools.cpetsc cimport CHKERR
 
 
+def set_section_dofs(
+    section: cpetsc.PetscSection_py,
+    sizes: np.ndarray,
+    offsets: np.ndarray | None = None,
+) -> None:
+    """Set the number of DoFs, and optionally the offsets, of the points of a section.
+
+    Parameters
+    ----------
+    section
+        The section. Its chart must already be set. Point ``pStart + i`` of
+        the chart gets ``sizes[i]`` DoFs, for each entry of ``sizes``.
+    sizes
+        The number of DoFs of each point, from the start of the chart.
+    offsets
+        The offset of each point, from the start of the chart. If it is
+        given, it must have the same length as ``sizes``.
+    """
+    cdef:
+        cpetsc.PetscInt p_start_c, i_c
+        const cpetsc.PetscInt[:] sizes_c
+        const cpetsc.PetscInt[:] offsets_c
+
+    p_start, p_end = section.getChart()
+    if len(sizes) > p_end - p_start:
+        raise ValueError(
+            f"Got {len(sizes)} sizes for a chart of {p_end - p_start} points"
+        )
+    if offsets is not None and len(offsets) != len(sizes):
+        raise ValueError(
+            f"Got {len(offsets)} offsets for {len(sizes)} sizes"
+        )
+    p_start_c = p_start
+    sizes_c = np.asarray(sizes, dtype=pyop3.dtypes.IntType)
+    for i_c in range(sizes_c.shape[0]):
+        CHKERR(cpetsc.PetscSectionSetDof(section.sec, p_start_c + i_c, sizes_c[i_c]))
+    if offsets is not None:
+        offsets_c = np.asarray(offsets, dtype=pyop3.dtypes.IntType)
+        for i_c in range(offsets_c.shape[0]):
+            CHKERR(cpetsc.PetscSectionSetOffset(section.sec, p_start_c + i_c, offsets_c[i_c]))
+
+
 def apply_constraints(section: cpetsc.PetscSection_py, sizes: np.ndarray, constrained: np.ndarray):
     assert False, "old code"
     cdef:

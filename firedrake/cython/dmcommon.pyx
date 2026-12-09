@@ -2101,9 +2101,13 @@ def compute_dm_renumbering(
     CHKERR(PetscBTCreate(nPoints_c, &seen_points))
     ptr = 0
 
+    # IS.indices returns a new copy of the indices on every access, so the
+    # indices are read once, outside the loop over the cells.
+    if reorder:
+        new_to_old_cell_numbering = new_to_old_cell_numbering_is.indices
     for cell in range(cStart, cEnd):
         if reorder:
-            cell = new_to_old_cell_numbering_is.indices[cell]
+            cell = new_to_old_cell_numbering[cell]
 
         get_transitive_closure(dm.dm, cell, PETSC_TRUE, &nclosure, &closure)
         for i in range(nclosure):

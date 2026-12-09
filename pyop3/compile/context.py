@@ -8,6 +8,8 @@ from abc import ABC, abstractmethod
 from functools import cached_property
 from typing import Any, List, Dict, Tuple, Self
 from mpi4py import MPI
+from petsc4py import PETSc
+import loopy as lp
 
 import numpy as np
 import cupy as cp
@@ -63,6 +65,9 @@ class Executable:
     the function pointer.
 
     """
+    runs_on_host = False
+    """Whether the compiled code runs on the host and so reads host arrays."""
+
     _comm: MPI.Comm
     include_dirs: tuple
     lib_dirs: tuple
@@ -98,6 +103,28 @@ class Executable:
     @abc.abstractmethod
     def as_callable_arg(buffer_view):
         pass
+
+    def argument_handle(self, buffer_view: Any, index: int) -> Any:
+        """Return the data structure behind a kernel argument.
+
+        Parameters
+        ----------
+        buffer_view
+            The buffer of the argument and its nest indices.
+        index
+            The position of the argument in the kernel arguments.
+
+        Returns
+        -------
+        Any
+            The array or matrix that the kernel reads or writes.
+        """
+        return buffer_view.handle
+
+    @staticmethod
+    @abc.abstractmethod
+    def handle_as_callable_arg(handle: Any) -> Any:
+        """Return the value that is passed to the compiled code for ``handle``."""
 
 
 class LoopVisitor(pyop3.visitors.ObjectVisitor):
